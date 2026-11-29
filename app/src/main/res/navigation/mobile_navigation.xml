@@ -21,6 +21,30 @@
         <action
             android:id="@+id/action_nav_ventas_to_saleDetailFragment"
             app:destination="@id/saleDetailFragment" />
+
+        <!-- Acción para navegar a PaymentsFragment (abonos del vendedor) -->
+        <action
+            android:id="@+id/action_nav_ventas_to_paymentsFragment"
+            app:destination="@id/paymentsFragment" />
+    </fragment>
+
+    <!-- PaymentsFragment: abonos del vendedor por rango de fechas -->
+    <fragment
+        android:id="@+id/paymentsFragment"
+        android:name="com.jugos_jaco_app.ui.payments.PaymentsFragment"
+        android:label="Abonos"
+        tools:layout="@layout/fragment_payments">
+
+        <argument
+            android:name="start_date"
+            android:defaultValue="@null"
+            app:argType="string"
+            app:nullable="true" />
+        <argument
+            android:name="end_date"
+            android:defaultValue="@null"
+            app:argType="string"
+            app:nullable="true" />
     </fragment>
     
     <!-- SaleDetailFragment -->
