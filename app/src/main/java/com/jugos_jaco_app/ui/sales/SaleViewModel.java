@@ -33,6 +33,9 @@ public class SaleViewModel extends ViewModel {
     private final MutableLiveData<Double> creditSalesTotal;
     private final MutableLiveData<Double> totalSales;
 
+    /** Solo se aplica la respuesta de la última carga (una fecha anterior no pisa la nueva). */
+    private int requestSequence = 0;
+
     public SaleViewModel() {
         salesList = new MutableLiveData<>(new ArrayList<>());
         isLoading = new MutableLiveData<>(false);
@@ -71,6 +74,7 @@ public class SaleViewModel extends ViewModel {
      * @param date Fecha opcional en formato dd-MM-yyyy para filtrar las ventas.
      */
     public void loadSales(Context context, String date) {
+        final int sequence = ++requestSequence;
         isLoading.setValue(true);
         errorMessage.setValue(null);
 
@@ -82,6 +86,9 @@ public class SaleViewModel extends ViewModel {
         JsonObjectRequest request = new JsonObjectRequest(
                 Request.Method.GET, url, null,
                 response -> {
+                    if (sequence != requestSequence) {
+                        return; // respuesta de una fecha anterior
+                    }
                     try {
                         processSalesResponse(response);
                         isLoading.setValue(false);
@@ -91,6 +98,9 @@ public class SaleViewModel extends ViewModel {
                     }
                 },
                 error -> {
+                    if (sequence != requestSequence) {
+                        return; // error de una fecha anterior
+                    }
                     errorMessage.setValue("Error de conexión: " + error.getMessage());
                     isLoading.setValue(false);
                 }) {

@@ -283,7 +283,11 @@ public class MainActivity extends AppCompatActivity {
         VolleySingleton.getInstance(this).addToRequestQueue(request);
     }
 
-    private void clearSessionAndRedirectToLogin() {
+    /**
+     * Limpia la sesión local y vuelve al login. Público para que los fragments puedan
+     * usarlo cuando la API responde 401 (sesión expirada).
+     */
+    public void clearSessionAndRedirectToLogin() {
         // Limpiar SharedPreferences
         SharedPreferences sharedPreferences = getSharedPreferences(Login.PREFS_NAME, Context.MODE_PRIVATE);
         SharedPreferences.Editor editor = sharedPreferences.edit();
