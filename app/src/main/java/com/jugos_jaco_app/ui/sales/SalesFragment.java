@@ -122,8 +122,10 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
             selectedPaymentsDate = savedInstanceState.getString(STATE_PAYMENTS_DATE);
         }
 
-        // Cargar datos de la fecha seleccionada (hoy la primera vez)
-        loadSales(selectedSalesDate, selectedPaymentsDate);
+        // Cargar la fecha que eligió el usuario; si no eligió ninguna, "hoy" se calcula de
+        // nuevo (al volver después de medianoche, ventas y abonos son del mismo día nuevo).
+        boolean userPickedDate = selectedSalesDate != null;
+        loadSales(selectedSalesDate, userPickedDate ? selectedPaymentsDate : null);
 
         return root;
     }
