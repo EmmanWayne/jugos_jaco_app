@@ -1,6 +1,8 @@
 package com.jugos_jaco_app.ui.utilities;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.After;
 import org.junit.Before;
@@ -10,8 +12,13 @@ import java.util.Date;
 import java.util.Locale;
 import java.util.TimeZone;
 
+/**
+ * Estos tests cambian el Locale y la zona horaria por defecto de la JVM (y los restauran
+ * en @After): asumen que los tests de esta clase no corren en paralelo.
+ */
 public class DateFormatsTest {
 
+    private static final Locale ARABIC = new Locale("ar", "EG");
     private static final TimeZone HONDURAS = TimeZone.getTimeZone("America/Tegucigalpa");
 
     /** 2026-11-20T00:00:00Z: así entrega MaterialDatePicker el 20 de noviembre. */
@@ -55,11 +62,23 @@ public class DateFormatsTest {
     }
 
     @Test
-    public void apiDateAlwaysUsesAsciiDigitsWhateverThePhoneLanguage() {
-        Locale.setDefault(new Locale("ar", "EG"));
+    public void apiDateFromInstantUsesAsciiDigitsWithArabicPhoneLanguage() {
+        Locale.setDefault(ARABIC);
 
         assertEquals("2026-11-20", DateFormats.toApiDate(new Date(NOV_20_UTC_MIDNIGHT + 12L * 60 * 60 * 1000), HONDURAS));
+    }
+
+    @Test
+    public void apiDateFromDatePickerValuesUsesAsciiDigitsWithArabicPhoneLanguage() {
+        Locale.setDefault(ARABIC);
+
         assertEquals("2026-11-20", DateFormats.toApiDate(2026, 10, 20));
+    }
+
+    @Test
+    public void pickerSelectionUsesAsciiDigitsWithArabicPhoneLanguage() {
+        Locale.setDefault(ARABIC);
+
         assertEquals("2026-11-20", DateFormats.fromPickerSelection(NOV_20_UTC_MIDNIGHT));
     }
 
@@ -84,6 +103,15 @@ public class DateFormatsTest {
         assertEquals(1, DateFormats.daysBetweenInclusive("2026-11-20", "2026-11-20"));
         assertEquals(31, DateFormats.daysBetweenInclusive("2026-10-21", "2026-11-20"));
         assertEquals(32, DateFormats.daysBetweenInclusive("2026-10-20", "2026-11-20"));
+    }
+
+    @Test
+    public void isValidApiDateAcceptsOnlyRealYearMonthDayDates() {
+        assertTrue(DateFormats.isValidApiDate("2026-11-20"));
+        assertFalse(DateFormats.isValidApiDate("2026-02-30"));
+        assertFalse(DateFormats.isValidApiDate("20/11/2026"));
+        assertFalse(DateFormats.isValidApiDate("2026-11-20T10:00"));
+        assertFalse(DateFormats.isValidApiDate(null));
     }
 
     @Test(expected = IllegalArgumentException.class)

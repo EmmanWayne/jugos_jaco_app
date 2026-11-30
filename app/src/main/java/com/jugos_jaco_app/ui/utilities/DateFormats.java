@@ -1,6 +1,6 @@
 package com.jugos_jaco_app.ui.utilities;
 
-import java.text.ParseException;
+import java.text.ParsePosition;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -71,6 +71,11 @@ public final class DateFormats {
         return format(DISPLAY_PATTERN, DISPLAY_LOCALE, UTC, date);
     }
 
+    /** true si el valor es una fecha válida en formato de la API (yyyy-MM-dd). */
+    public static boolean isValidApiDate(String apiDate) {
+        return parseApiDate(apiDate) != null;
+    }
+
     /** Cantidad de días entre dos fechas de la API, contando ambos extremos. */
     public static int daysBetweenInclusive(String startApiDate, String endApiDate) {
         long start = toPickerSelection(startApiDate);
@@ -86,11 +91,13 @@ public final class DateFormats {
         SimpleDateFormat parser = new SimpleDateFormat(API_PATTERN, Locale.US);
         parser.setTimeZone(UTC);
         parser.setLenient(false);
-        try {
-            return parser.parse(apiDate);
-        } catch (ParseException e) {
+        // parse(String) ignora texto sobrante ("2026-11-20T10:00"); se exige el valor completo.
+        ParsePosition position = new ParsePosition(0);
+        Date date = parser.parse(apiDate, position);
+        if (date == null || position.getIndex() != apiDate.length()) {
             return null;
         }
+        return date;
     }
 
     private static String format(String pattern, Locale locale, TimeZone timeZone, Date date) {

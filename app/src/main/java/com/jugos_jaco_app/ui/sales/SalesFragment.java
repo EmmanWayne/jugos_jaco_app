@@ -19,10 +19,14 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.fragment.app.Fragment;
 import androidx.lifecycle.ViewModelProvider;
+import androidx.navigation.NavController;
+import androidx.navigation.NavDestination;
 import androidx.navigation.Navigation;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.android.volley.DefaultRetryPolicy;
+import com.android.volley.NetworkResponse;
 import com.android.volley.Request;
 import com.android.volley.toolbox.JsonObjectRequest;
 import com.android.volley.toolbox.Volley;
@@ -38,6 +42,7 @@ import com.jugos_jaco_app.ui.payments.PaymentsFragment;
 import com.jugos_jaco_app.ui.utilities.DateFormats;
 import com.jugos_jaco_app.ui.utilities.MoneyFormat;
 import com.jugos_jaco_app.ui.utilities.Utilities;
+import com.jugos_jaco_app.ui.utilities.VolleySingleton;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -63,12 +68,25 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
     private double currentCreditSales = 0.0;
     private double currentTotalPayments = 0.0;
 
-    // Estado de los abonos: si la carga falla no se muestra un total falso de L. 0.00.
+    // Estado de ventas y abonos: mientras cargan o si fallan no se muestran montos
+    // (ni totales calculados) que no correspondan a la fecha seleccionada.
     private static final String TAG = "SalesFragment";
     private static final String NO_VALUE = "—";
+    private static final String STATE_SALES_DATE = "sales_date";
+    private static final String STATE_PAYMENTS_DATE = "payments_date";
+    private static final String PAYMENTS_REQUEST_TAG = "SalesFragment.payments";
+    private static final int PAYMENTS_TIMEOUT_MS = 10000;
+    private boolean salesPending = false;
+    private boolean salesLoadFailed = false;
+    private boolean paymentsPending = false;
     private boolean paymentsLoadFailed = false;
     private int paymentsRequestSequence = 0;
-    /** Fecha de los abonos mostrados (yyyy-MM-dd); se pasa a la vista de abonos. */
+    /**
+     * Fechas seleccionadas. Sobreviven al volver de otra pantalla (el fragment sigue en
+     * el back stack) y se guardan en onSaveInstanceState. Ventas: dd-MM-yyyy o null (hoy).
+     * Abonos: yyyy-MM-dd; se pasa a la vista de abonos.
+     */
+    private String selectedSalesDate;
     private String selectedPaymentsDate;
     private Snackbar paymentsErrorSnackbar;
     
@@ -98,10 +116,23 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
         setupObservers();
         setupListeners();
         
-        // Cargar datos
-        loadSales();
+        // Restaurar la fecha elegida si el proceso se recreó
+        if (savedInstanceState != null && selectedPaymentsDate == null) {
+            selectedSalesDate = savedInstanceState.getString(STATE_SALES_DATE);
+            selectedPaymentsDate = savedInstanceState.getString(STATE_PAYMENTS_DATE);
+        }
+
+        // Cargar datos de la fecha seleccionada (hoy la primera vez)
+        loadSales(selectedSalesDate, selectedPaymentsDate);
 
         return root;
+    }
+
+    @Override
+    public void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString(STATE_SALES_DATE, selectedSalesDate);
+        outState.putString(STATE_PAYMENTS_DATE, selectedPaymentsDate);
     }
 
     @Override
@@ -114,7 +145,12 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
     }
 
     private void showDatePicker() {
+        // Abre en la fecha que se está mostrando (hoy si no se eligió otra)
         java.util.Calendar today = java.util.Calendar.getInstance();
+        if (selectedPaymentsDate != null && DateFormats.isValidApiDate(selectedPaymentsDate)) {
+            String[] parts = selectedPaymentsDate.split("-");
+            today.set(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]) - 1, Integer.parseInt(parts[2]));
+        }
         android.app.DatePickerDialog datePickerDialog = new android.app.DatePickerDialog(
                 requireContext(),
                 (view, year, month, dayOfMonth) -> {
@@ -131,6 +167,8 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
                 today.get(java.util.Calendar.DAY_OF_MONTH)
         );
         datePickerDialog.getDatePicker().setCalendarViewShown(true);
+        // Sin fechas futuras: no hay ventas ni abonos que mostrar
+        datePickerDialog.getDatePicker().setMaxDate(System.currentTimeMillis());
         datePickerDialog.show();
     }
 
@@ -180,6 +218,15 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
         // Observar estado de carga
         saleViewModel.getIsLoading().observe(getViewLifecycleOwner(), isLoading -> {
             progressBar.setVisibility(isLoading ? View.VISIBLE : View.GONE);
+
+            // Terminó la carga de ventas pedida: éxito o error según el mensaje del ViewModel
+            if (!isLoading && salesPending) {
+                salesPending = false;
+                String error = saleViewModel.getErrorMessage().getValue();
+                salesLoadFailed = error != null && !error.isEmpty();
+                renderSalesCards();
+                updateCalculatedTotals();
+            }
         });
 
         // Observar mensajes de error
@@ -192,13 +239,13 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
         // Observar totales
         saleViewModel.getCashSalesTotal().observe(getViewLifecycleOwner(), total -> {
             currentCashSales = total;
-            tvCashSales.setText(MoneyFormat.lempiras(total));
+            renderSalesCards();
             updateCalculatedTotals();
         });
 
         saleViewModel.getCreditSalesTotal().observe(getViewLifecycleOwner(), total -> {
             currentCreditSales = total;
-            tvCreditSales.setText(MoneyFormat.lempiras(total));
+            renderSalesCards();
             updateCalculatedTotals();
         });
 
@@ -242,21 +289,44 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
     }
 
     /**
-     * Carga las ventas desde el servidor (fecha actual por defecto).
-     */
-    private void loadSales() {
-        loadSales(null, null);
-    }
-
-    /**
      * Carga las ventas desde el servidor para una fecha específica.
      */
     private void loadSales(String salesDate, String paymentsDate) {
         if (getContext() != null) {
-            saleViewModel.loadSales(getContext(), salesDate);
+            selectedSalesDate = salesDate;
             selectedPaymentsDate = paymentsDate != null ? paymentsDate : DateFormats.todayApiDate();
+            renderSummaryTitle();
+
+            // Hasta que respondan, no se muestran los montos de la fecha anterior
+            salesPending = true;
+            salesLoadFailed = false;
+            renderSalesCards();
+
+            saleViewModel.loadSales(getContext(), salesDate);
             loadTodayPayments(selectedPaymentsDate); // Cargar también los pagos de la fecha seleccionada
         }
+    }
+
+    /** El título indica la fecha cuando no es hoy (la fecha elegida no se ve en otro lugar). */
+    private void renderSummaryTitle() {
+        boolean isToday = DateFormats.todayApiDate().equals(selectedPaymentsDate);
+        binding.tvSalesSummaryTitle.setText(isToday
+                ? "Resumen de Ventas"
+                : "Resumen de Ventas · " + DateFormats.apiToDisplay(selectedPaymentsDate));
+    }
+
+    private void renderSalesCards() {
+        boolean unavailable = salesPending || salesLoadFailed;
+        tvCashSales.setText(unavailable ? NO_VALUE : MoneyFormat.lempiras(currentCashSales));
+        tvCreditSales.setText(unavailable ? NO_VALUE : MoneyFormat.lempiras(currentCreditSales));
+    }
+
+    /** Monto de la tarjeta de abonos; TalkBack lee la descripción del contenedor clickeable. */
+    private void setPaymentsCardText(String text) {
+        tvTotalPayments.setText(text);
+        String spoken = NO_VALUE.equals(text) ? "no disponible" : text;
+        binding.layoutTotalPayments.setContentDescription(
+                "Abonos del día: " + spoken + ". Toca para ver el detalle.");
     }
 
     /**
@@ -270,6 +340,12 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
         final String queryDate = date != null ? date : DateFormats.todayApiDate();
         final int sequence = ++paymentsRequestSequence;
         dismissPaymentsError();
+
+        // Mientras carga no se muestra el total de la fecha anterior
+        paymentsPending = true;
+        paymentsLoadFailed = false;
+        setPaymentsCardText(NO_VALUE);
+        updateCalculatedTotals();
 
         String url = Utilities.URL + "account-receivable/payments?date=" + queryDate;
         // Se lee aquí: getHeaders() corre más tarde, cuando el fragment ya podría no existir.
@@ -294,12 +370,15 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
                             totalPayments += payment.getDouble("amount");
                         }
 
+                        paymentsPending = false;
                         paymentsLoadFailed = false;
                         currentTotalPayments = totalPayments;
-                        tvTotalPayments.setText(MoneyFormat.lempiras(totalPayments));
+                        setPaymentsCardText(MoneyFormat.lempiras(totalPayments));
                         updateCalculatedTotals();
                     } catch (JSONException e) {
-                        Log.e(TAG, "Respuesta de abonos inválida", e);
+                        // Sin el mensaje de la excepción: org.json lo arma con el valor recibido.
+                        Log.e(TAG, "Respuesta de abonos inválida (" + queryDate + "): "
+                                + e.getClass().getSimpleName());
                         onPaymentsLoadFailed();
                     }
                 },
@@ -307,7 +386,9 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
                     if (binding == null || sequence != paymentsRequestSequence) {
                         return;
                     }
-                    Log.w(TAG, "Error al cargar abonos", error);
+                    NetworkResponse networkResponse = error.networkResponse;
+                    Log.w(TAG, "Error al cargar abonos (" + queryDate + ", status "
+                            + (networkResponse != null ? networkResponse.statusCode : -1) + ")", error);
                     onPaymentsLoadFailed();
                 }
         ) {
@@ -320,8 +401,12 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
             }
         };
 
-        // Agregar la solicitud a la cola
-        Volley.newRequestQueue(requireContext()).add(request);
+        // GET idempotente: un reintento con timeout amplio para redes móviles lentas.
+        request.setRetryPolicy(new DefaultRetryPolicy(PAYMENTS_TIMEOUT_MS, 1, 1f));
+        request.setTag(PAYMENTS_REQUEST_TAG);
+
+        // Cola compartida (no una cola nueva por petición); se cancela en onDestroyView
+        VolleySingleton.getInstance(requireContext()).addToRequestQueue(request);
     }
 
     /**
@@ -329,9 +414,10 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
      * dependen de los abonos quedan en "—" y se ofrece reintentar.
      */
     private void onPaymentsLoadFailed() {
+        paymentsPending = false;
         paymentsLoadFailed = true;
         currentTotalPayments = 0.0;
-        tvTotalPayments.setText(NO_VALUE);
+        setPaymentsCardText(NO_VALUE);
         updateCalculatedTotals();
 
         paymentsErrorSnackbar = Snackbar.make(binding.getRoot(),
@@ -352,19 +438,27 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
      * Abre la vista de abonos con la fecha que se está mostrando en Ventas.
      */
     private void openPaymentsDetail() {
+        // Un doble toque dispararía dos navegaciones; la segunda ya no encuentra la acción
+        // desde PaymentsFragment y lanza IllegalArgumentException. Solo se navega desde Ventas.
+        NavController navController = Navigation.findNavController(requireView());
+        NavDestination current = navController.getCurrentDestination();
+        if (current == null || current.getId() != R.id.nav_ventas) {
+            return;
+        }
+
         String date = selectedPaymentsDate != null ? selectedPaymentsDate : DateFormats.todayApiDate();
         Bundle bundle = new Bundle();
         bundle.putString(PaymentsFragment.ARG_START_DATE, date);
         bundle.putString(PaymentsFragment.ARG_END_DATE, date);
-        Navigation.findNavController(requireView()).navigate(R.id.action_nav_ventas_to_paymentsFragment, bundle);
+        navController.navigate(R.id.action_nav_ventas_to_paymentsFragment, bundle);
     }
 
     /**
      * Actualiza los totales calculados (Total Esperado y Total Acumulado).
      */
     private void updateCalculatedTotals() {
-        // Sin abonos confiables, los totales que los incluyen no se pueden calcular
-        if (paymentsLoadFailed) {
+        // Sin ventas y abonos confiables de la fecha seleccionada no se pueden calcular
+        if (salesPending || salesLoadFailed || paymentsPending || paymentsLoadFailed) {
             tvTotalExpected.setText(NO_VALUE);
             tvTotalSales.setText(NO_VALUE);
             return;
@@ -394,6 +488,7 @@ public class SalesFragment extends Fragment implements SalesAdapter.OnSaleClickL
     public void onDestroyView() {
         super.onDestroyView();
         dismissPaymentsError();
+        VolleySingleton.getInstance(requireContext()).getRequestQueue().cancelAll(PAYMENTS_REQUEST_TAG);
         binding = null;
     }
     

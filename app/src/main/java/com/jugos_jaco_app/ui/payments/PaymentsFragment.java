@@ -12,6 +12,7 @@ import androidx.core.util.Pair;
 import androidx.fragment.app.Fragment;
 import androidx.recyclerview.widget.LinearLayoutManager;
 
+import com.android.volley.DefaultRetryPolicy;
 import com.android.volley.NetworkResponse;
 import com.android.volley.Request;
 import com.android.volley.VolleyError;
@@ -20,6 +21,7 @@ import com.google.android.material.datepicker.CalendarConstraints;
 import com.google.android.material.datepicker.DateValidatorPointBackward;
 import com.google.android.material.datepicker.MaterialDatePicker;
 import com.google.android.material.snackbar.Snackbar;
+import com.jugos_jaco_app.MainActivity;
 import com.jugos_jaco_app.databinding.FragmentPaymentsBinding;
 import com.jugos_jaco_app.ui.adapters.SellerPaymentAdapter;
 import com.jugos_jaco_app.ui.clients.ClientsFragment;
@@ -38,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Abonos del vendedor en un rango de fechas (GET account-receivable/payments).
@@ -53,11 +56,16 @@ public class PaymentsFragment extends Fragment {
     private static final int MAX_RANGE_DAYS = 31;
     private static final String TAG = "PaymentsFragment";
     private static final String RANGE_PICKER_TAG = "payments_range_picker";
+    /** Etiqueta de las peticiones de esta pantalla, para cancelarlas al salir. */
+    private static final String REQUEST_TAG = "PaymentsFragment.payments";
+    private static final int TIMEOUT_MS = 10000;
 
     private FragmentPaymentsBinding binding;
     private SellerPaymentAdapter adapter;
     private String startDate;
     private String endDate;
+    /** La última carga respondió 401: el botón del estado de error lleva al login. */
+    private boolean sessionExpired = false;
 
     /** Solo se aplica la respuesta de la última petición (descarta respuestas viejas). */
     private int requestSequence = 0;
@@ -78,8 +86,11 @@ public class PaymentsFragment extends Fragment {
         binding.rvPayments.setLayoutManager(new LinearLayoutManager(requireContext()));
         binding.rvPayments.setAdapter(adapter);
 
-        binding.btnSelectRange.setOnClickListener(v -> showRangePicker());
-        binding.btnRetry.setOnClickListener(v -> loadPayments());
+        binding.btnSelectRange.setOnClickListener(v -> showRangePicker(startDate, endDate));
+        binding.btnRetry.setOnClickListener(v -> onErrorActionClicked());
+
+        // Tras una rotación el selector se restaura solo, pero sin listener: se vuelve a enlazar.
+        reattachRangePickerListener();
 
         renderDateRange();
         loadPayments();
@@ -95,23 +106,32 @@ public class PaymentsFragment extends Fragment {
     @Override
     public void onDestroyView() {
         super.onDestroyView();
+        VolleySingleton.getInstance(requireContext()).getRequestQueue().cancelAll(REQUEST_TAG);
         binding = null;
     }
 
+    /** Toma el rango del estado guardado o de los argumentos; si no es válido usa hoy. */
     private void restoreRange(@Nullable Bundle savedInstanceState) {
         Bundle source = savedInstanceState != null ? savedInstanceState : getArguments();
         String today = DateFormats.todayApiDate();
-        startDate = source != null ? source.getString(ARG_START_DATE) : null;
-        endDate = source != null ? source.getString(ARG_END_DATE) : null;
-        if (startDate == null) {
-            startDate = today;
+        String start = source != null ? source.getString(ARG_START_DATE) : null;
+        String end = source != null ? source.getString(ARG_END_DATE) : null;
+
+        if (!DateFormats.isValidApiDate(start)) {
+            start = today;
         }
-        if (endDate == null) {
-            endDate = startDate;
+        if (!DateFormats.isValidApiDate(end)) {
+            end = start;
         }
+        if (DateFormats.daysBetweenInclusive(start, end) < 1
+                || DateFormats.daysBetweenInclusive(start, end) > MAX_RANGE_DAYS) {
+            end = start;
+        }
+        startDate = start;
+        endDate = end;
     }
 
-    private void showRangePicker() {
+    private void showRangePicker(String selectedStart, String selectedEnd) {
         // El picker trabaja con medianoche UTC; "hoy" se calcula con la zona del
         // dispositivo y se convierte, para no habilitar mañana en la noche local.
         long todaySelection = DateFormats.toPickerSelection(DateFormats.todayApiDate());
@@ -123,11 +143,25 @@ public class PaymentsFragment extends Fragment {
         MaterialDatePicker<Pair<Long, Long>> picker = MaterialDatePicker.Builder.dateRangePicker()
                 .setTitleText("Rango de fechas (máximo " + MAX_RANGE_DAYS + " días)")
                 .setSelection(new Pair<>(
-                        DateFormats.toPickerSelection(startDate),
-                        DateFormats.toPickerSelection(endDate)))
+                        DateFormats.toPickerSelection(selectedStart),
+                        DateFormats.toPickerSelection(selectedEnd)))
                 .setCalendarConstraints(constraints)
                 .build();
 
+        attachRangePickerListener(picker);
+        picker.show(getChildFragmentManager(), RANGE_PICKER_TAG);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void reattachRangePickerListener() {
+        Fragment restored = getChildFragmentManager().findFragmentByTag(RANGE_PICKER_TAG);
+        if (restored instanceof MaterialDatePicker) {
+            attachRangePickerListener((MaterialDatePicker<Pair<Long, Long>>) restored);
+        }
+    }
+
+    private void attachRangePickerListener(MaterialDatePicker<Pair<Long, Long>> picker) {
+        picker.clearOnPositiveButtonClickListeners();
         picker.addOnPositiveButtonClickListener(selection -> {
             if (binding == null || selection == null || selection.first == null || selection.second == null) {
                 return;
@@ -136,9 +170,14 @@ public class PaymentsFragment extends Fragment {
             String newEnd = DateFormats.fromPickerSelection(selection.second);
 
             if (DateFormats.daysBetweenInclusive(newStart, newEnd) > MAX_RANGE_DAYS) {
+                // Se reabre conservando la fecha inicial y con la final ajustada al máximo,
+                // para que el usuario no pierda lo que eligió.
+                String maxEnd = DateFormats.fromPickerSelection(
+                        selection.first + TimeUnit.DAYS.toMillis(MAX_RANGE_DAYS - 1));
                 Snackbar.make(binding.getRoot(),
-                        "El rango no puede superar " + MAX_RANGE_DAYS + " días.",
+                        "El rango no puede superar " + MAX_RANGE_DAYS + " días. Ajusta la fecha final.",
                         Snackbar.LENGTH_LONG).show();
+                showRangePicker(newStart, maxEnd);
                 return;
             }
 
@@ -147,8 +186,14 @@ public class PaymentsFragment extends Fragment {
             renderDateRange();
             loadPayments();
         });
+    }
 
-        picker.show(getChildFragmentManager(), RANGE_PICKER_TAG);
+    private void onErrorActionClicked() {
+        if (sessionExpired && getActivity() instanceof MainActivity) {
+            ((MainActivity) getActivity()).clearSessionAndRedirectToLogin();
+            return;
+        }
+        loadPayments();
     }
 
     private void loadPayments() {
@@ -156,6 +201,7 @@ public class PaymentsFragment extends Fragment {
             return;
         }
         final int sequence = ++requestSequence;
+        final String rangeForLog = startDate + ".." + endDate;
         showLoading();
 
         String url = Utilities.URL + "account-receivable/payments?start_date=" + startDate
@@ -174,16 +220,19 @@ public class PaymentsFragment extends Fragment {
                     try {
                         showPayments(parsePayments(response.getJSONArray("data")));
                     } catch (JSONException e) {
-                        Log.e(TAG, "Respuesta de abonos inválida", e);
-                        showError("No se pudo leer la respuesta del servidor.");
+                        // Sin el mensaje de la excepción: org.json lo arma con el valor recibido.
+                        Log.e(TAG, "Respuesta de abonos inválida (" + rangeForLog + "): "
+                                + e.getClass().getSimpleName());
+                        showError("No se pudo leer la respuesta del servidor.", false);
                     }
                 },
                 error -> {
                     if (binding == null || sequence != requestSequence) {
                         return;
                     }
-                    Log.w(TAG, "Error al cargar abonos", error);
-                    showError(messageFor(error));
+                    Log.w(TAG, "Error al cargar abonos (" + rangeForLog + ", status "
+                            + statusCodeOf(error) + ")", error);
+                    showError(messageFor(error), statusCodeOf(error) == 401);
                 }
         ) {
             @Override
@@ -194,6 +243,9 @@ public class PaymentsFragment extends Fragment {
                 return headers;
             }
         };
+        // GET idempotente: un reintento con timeout amplio para redes móviles lentas.
+        request.setRetryPolicy(new DefaultRetryPolicy(TIMEOUT_MS, 1, 1f));
+        request.setTag(REQUEST_TAG);
 
         VolleySingleton.getInstance(requireContext()).addToRequestQueue(request);
     }
@@ -224,18 +276,23 @@ public class PaymentsFragment extends Fragment {
         return item.isNull(key) ? null : item.optString(key);
     }
 
-    private static String messageFor(VolleyError error) {
+    private static int statusCodeOf(VolleyError error) {
         NetworkResponse response = error.networkResponse;
-        if (response == null) {
+        return response != null ? response.statusCode : -1;
+    }
+
+    private static String messageFor(VolleyError error) {
+        int status = statusCodeOf(error);
+        if (status == -1) {
             return "Sin conexión. Revisa tu internet e intenta de nuevo.";
         }
-        switch (response.statusCode) {
+        switch (status) {
             case 401:
                 return "Tu sesión expiró. Vuelve a iniciar sesión.";
             case 422:
-                return "El rango de fechas no es válido (máximo " + MAX_RANGE_DAYS + " días, sin fechas futuras).";
+                return "El rango de fechas no es válido (máximo " + MAX_RANGE_DAYS + " días).";
             default:
-                return "No se pudieron cargar los abonos (error " + response.statusCode + ").";
+                return "No se pudieron cargar los abonos (error " + status + ").";
         }
     }
 
@@ -269,11 +326,14 @@ public class PaymentsFragment extends Fragment {
         binding.layoutEmptyState.setVisibility(payments.isEmpty() ? View.VISIBLE : View.GONE);
     }
 
-    private void showError(String message) {
+    private void showError(String message, boolean isSessionExpired) {
+        sessionExpired = isSessionExpired;
         binding.progressBar.setVisibility(View.GONE);
         binding.rvPayments.setVisibility(View.GONE);
         binding.layoutEmptyState.setVisibility(View.GONE);
         binding.tvErrorMessage.setText(message);
+        // Con la sesión expirada reintentar fallaría igual: se ofrece volver al login.
+        binding.btnRetry.setText(isSessionExpired ? "Iniciar sesión" : "Reintentar");
         binding.layoutErrorState.setVisibility(View.VISIBLE);
         binding.tvPaymentsTotal.setText("—");
         binding.tvPaymentsCount.setText("—");
